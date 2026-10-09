@@ -64,7 +64,7 @@ public:
 
   Image<float> noise_out;
   // Binary mask of voxels at which a valid noise level was ESTIMATED, captured before any
-  //   sanitisation or imputation touches the map. It is what restores the information the exported
+  //   sanitisation or fill touches the map. It is what restores the information the exported
   //   noise map used to carry by holding zero where estimation failed; that map is now filled
   //   everywhere, which is better for the pipeline but makes a failure invisible in the primary
   //   output. Voxels filled from the patch-derived bound are likewise absent from this mask: a

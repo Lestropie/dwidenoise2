@@ -35,15 +35,18 @@
 //   2. Power-invariance. Conditioning a map of sigma and conditioning the map of sigma^2 and then
 //      taking the square root agree. This is the property arithmetic smoothing fails, and hence the
 //      direct test of the reason the operation is performed in the log domain at all.
-//   3. Imputation without smoothing. With no width requested, valid voxels are returned unchanged
-//      and invalid ones are filled -- ie. conditioning is not conditional on smoothing.
-//   4. A hole wider than the kernel. A 7^3 cube of NaN is filled, and every filled value obeys the
-//      maximum principle, lying within the range of the valid values that surround it.
+//   3. Filling without smoothing. With no width requested, valid voxels are returned unchanged and
+//      invalid ones are filled by the least-squares fill -- ie. conditioning is not conditional on
+//      smoothing.
+//   4. A wide hole. A 7^3 cube of NaN is filled, and at length scale zero (the membrane fill) every
+//      filled value obeys the maximum principle, lying within the range of the valid values that
+//      surround it.
 //   5. A wholly invalid map throws where it would seed a further iteration, and returns with its
 //      NaNs intact where it is only being exported.
-//   6. Two-image exactness. Against a brute-force 3D normalised convolution in double precision.
-//      This is what pins the claim that the numerator/denominator formulation is exact, as opposed
-//      to the per-axis renormalisation of MRtrix3's own missing-data path.
+//   6. Two-image exactness. Against a brute-force 3D normalised convolution in double precision,
+//      compared over the voxels valid in the input (the smoothing acts on those alone; the holes are
+//      decided by the fill). This is what pins the claim that the numerator/denominator formulation
+//      is exact, as opposed to the per-axis renormalisation of MRtrix3's own missing-data path.
 //   7. Axis-order independence. Conditioning a map whose strides are permuted, and permuting the
 //      result back, gives the same answer. This is the property the per-axis renormalisation fails,
 //      and this test is the guard against regressing to it.
@@ -325,15 +328,28 @@ void test_wide_hole() {
         lo = std::min(lo, double(at(map, i, j, k)));
         hi = std::max(hi, double(at(map, i, j, k)));
       }
-  // A 7x7x7 cube of NaN: half-width three voxels, so no single pass of a 3x3x3 kernel can reach
-  //   its centre, and no plausible enlargement of that kernel would be a general answer.
+  // A 7x7x7 cube of NaN: half-width three voxels, so that the centre of the hole lies well away from
+  //   every valid voxel.
   for (ssize_t k = 4; k != 11; ++k)
     for (ssize_t j = 4; j != 11; ++j)
       for (ssize_t i = 4; i != 11; ++i)
         set(map, i, j, k, NaN);
 
-  MR::Image<float> out = condition_noise_map(map, noise_pad_type::NONE, 0.0);
-  check(all_valid(out), "a hole three voxels deep is closed by iterated imputation");
+  // The maximum principle is a property of the membrane (harmonic) fill, ie. of length scale zero,
+  //   which is therefore requested explicitly; at a positive length scale the thin-plate term
+  //   continues the curvature of the data around the hole and may overshoot their range.
+  MR::Denoise::NoiseFillParameters membrane;
+  membrane.length_scale = 0.0;
+  MR::Image<float> out = condition_noise_map(map,
+                                             noise_pad_type::NONE,
+                                             0.0,
+                                             nullptr,
+                                             noise_unfilled_type::THROW,
+                                             "the estimated noise level map",
+                                             membrane);
+  check(all_valid(out), "a hole three voxels deep is closed by the least-squares fill");
+  MR::Image<float> out_default = condition_noise_map(map, noise_impute_type::NONE, noise_pad_type::NONE, 0.0);
+  check(all_valid(out_default), "a hole three voxels deep is closed at the default fill parameters");
   bool within = true;
   for (ssize_t k = 4; k != 11; ++k)
     for (ssize_t j = 4; j != 11; ++j)
@@ -381,8 +397,9 @@ void test_all_invalid() {
   // Holes that no valid voxel can reach, in a map that does hold valid voxels elsewhere: the
   //   pathological case is not "no valid voxel" but "no valid voxel connected to this one", and
   //   with a map that is entirely one or entirely the other there would be nothing to distinguish.
-  //   Here the whole map is invalid except one isolated plane, so every hole is eventually reached
-  //   and the map conditions successfully; that it does is the point.
+  //   Here the whole map is invalid except one isolated plane. The membrane term of the fill keeps
+  //   its system positive definite even so, and the map conditions successfully; that it does is the
+  //   point.
   MR::Image<float> partial = constant_map(H, NaN);
   for (ssize_t j = 0; j != H.size(1); ++j)
     for (ssize_t i = 0; i != H.size(0); ++i)
@@ -459,9 +476,9 @@ void test_two_image_exactness() {
   for (ssize_t k = 0; k != N; ++k) {
     for (ssize_t j = 0; j != N; ++j) {
       for (ssize_t i = 0; i != N; ++i) {
-        // Holes sparse enough that no voxel is left without support inside the smoothing kernel,
-        //   so the reference and the implementation are compared on the convolution alone rather
-        //   than on what either does about a voxel the convolution could not fill.
+        // Holes sparse enough that every valid voxel has ample support inside the smoothing
+        //   kernel. Only the valid voxels are compared below: the smoothing acts on those alone, and
+        //   the holes are filled afterwards by the least-squares fill, not by the convolution.
         const bool hole = uniform(rng) < 0.08;
         const double sigma = 2.0 + std::sin(0.7 * double(i)) + 0.5 * std::cos(0.9 * double(j) + 0.3 * double(k));
         set(map, i, j, k, hole ? NaN : float(sigma));
@@ -480,6 +497,8 @@ void test_two_image_exactness() {
   for (ssize_t k = 0; k != N; ++k) {
     for (ssize_t j = 0; j != N; ++j) {
       for (ssize_t i = 0; i != N; ++i) {
+        if (!valid[index(i, j, k)])
+          continue;
         const double expected = std::exp(0.5 * reference[index(i, j, k)]);
         const double got = double(at(out, i, j, k));
         worst = std::max(worst, std::fabs(got - expected) / expected);
@@ -489,7 +508,7 @@ void test_two_image_exactness() {
   }
   std::fprintf(stderr, "   compared %zu voxels; worst relative difference %.3g\n", compared, worst);
   // Float storage of the two intermediate images is the only source of disagreement.
-  check(worst < 1e-5, "the two-image formulation is the exact 3D normalised convolution");
+  check(worst < 1e-5, "at every valid voxel, the two-image formulation is the exact 3D normalised convolution");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -30,6 +30,7 @@
 #include "axes.h"
 #include "denoise/mask.h"
 #include "denoise/metadata.h"
+#include "denoise/noise_fill.h"
 #include "exception.h"
 #include "filter/smooth.h"
 #include "math/math.h"
@@ -238,8 +239,8 @@ class FromLogNoiseFunctor {
 public:
   void operator()(Image<float> &image) {
     const float x = image.value();
-    // A voxel still invalid here survived every fill mechanism, and only the RETAIN policy lets one
-    //   through; exp() of NaN preserves it rather than manufacturing a value.
+    // A voxel still invalid here could not be filled, and only the RETAIN policy lets one through;
+    //   exp() of NaN preserves it rather than manufacturing a value.
     image.value() = std::isfinite(x) ? float(std::exp(0.5 * default_type(x))) : x;
   }
 };
@@ -265,8 +266,8 @@ public:
   explicit NormalisedConvolutionCombineFunctor(const default_type epsilon) : epsilon(epsilon) {}
   void operator()(Image<float> &x, Image<float> &numerator, Image<float> &denominator) {
     const default_type weight = default_type(denominator.value());
-    // No valid support anywhere within the kernel: leave the voxel invalid for the imputation
-    //   passes that follow, rather than dividing two near-zeros.
+    // No valid support anywhere within the kernel: leave the voxel invalid for the fill that
+    //   follows, rather than dividing two near-zeros.
     x.value() = weight > epsilon ? float(default_type(numerator.value()) / weight)
                                  : std::numeric_limits<float>::quiet_NaN();
   }
@@ -361,6 +362,22 @@ private:
   std::atomic<size_t> *filled;
 };
 
+
+// Record which voxels of a log-domain map are holes, and later return exactly those to the invalid
+//   state: smoothing writes a value at every voxel within reach of valid data, and the holes must be
+//   decided by the fill instead.
+class RecordHolesFunctor {
+public:
+  void operator()(Image<float> &x, Image<bool> &hole) { hole.value() = !std::isfinite(x.value()); }
+};
+class RestoreHolesFunctor {
+public:
+  void operator()(Image<float> &x, Image<bool> &hole) {
+    if (hole.value())
+      x.value() = std::numeric_limits<float>::quiet_NaN();
+  }
+};
+
 // Fill every voxel of a scratch image with a fixed value.
 class FillFloatFunctor {
 public:
@@ -385,7 +402,7 @@ private:
 };
 // Number of voxels of a map holding no usable value: NaN at any point after sanitisation, and
 //   equivalently anything failing noise_level_is_valid() before it. Serial: the maps this is
-//   applied to are the sub-sampled grid, and the count is needed as a scalar between passes.
+//   applied to are the sub-sampled grid, and the count is needed as a scalar.
 size_t count_invalid_noise_levels(Image<float> &image) {
   size_t count = 0;
   for (auto l = Loop(image)(image); l; ++l) {
@@ -457,12 +474,22 @@ Image<float> condition_noise_map(Image<float> &in,
                                  const default_type fwhm,
                                  const Header *coverage,
                                  const noise_unfilled_type unfilled,
-                                 const std::string &context) {
+                                 const std::string &context,
+                                 const NoiseFillParameters &fill) {
   assert(fwhm >= 0.0);
+  if (!(std::isfinite(fill.length_scale) && fill.length_scale >= 0.0))
+    throw Exception("Length scale of the noise level map fill must be finite and non-negative"
+                    " (got " +
+                    str(fill.length_scale) + ")");
+  if (!(std::isfinite(fill.tolerance) && fill.tolerance > 0.0))
+    throw Exception("Tolerance of the noise level map fill must be finite and positive"
+                    " (got " +
+                    str(fill.tolerance) + ")");
+  if (fill.max_iterations < 0)
+    throw Exception("Iteration limit of the noise level map fill must not be negative"
+                    " (got " +
+                    str(fill.max_iterations) + ")");
   Header H(in);
-  // Imputation weights are formed from the map's OWN voxel spacings, which for an iterative
-  //   schedule differ from one iteration to the next; padding does not change them.
-  const std::array<default_type, 3> spacing{H.spacing(0), H.spacing(1), H.spacing(2)};
   // Margin required either side for cubic interpolation to be well-posed.
   constexpr ssize_t interp_margin = 2;
   std::array<ssize_t, 3> pad_lo{0, 0, 0};
@@ -502,6 +529,27 @@ Image<float> condition_noise_map(Image<float> &in,
                                                                                default_type(-pad_lo[1]), //
                                                                                default_type(-pad_lo[2])};
   }
+  {
+    // The bound on the length scale (see max_noise_fill_length_scale_ratio) depends on the extent of
+    //   the grid the fill is solved on. That grid is padded by at least the interpolation margin
+    //   whenever padding is requested; assuming that margin whatever "pad" is makes the admitted
+    //   length scales independent of it.
+    const default_type finest_spacing = std::min({in.spacing(0), in.spacing(1), in.spacing(2)});
+    default_type extent = 0.0;
+    for (size_t axis = 0; axis != 3; ++axis)
+      extent =
+          std::max(extent, default_type(std::max(H.size(axis), in.size(axis) + 2 * interp_margin)) * in.spacing(axis));
+    const default_type max_length_scale =
+        finest_spacing *
+        std::min(max_noise_fill_length_scale_ratio, max_noise_fill_scale_extent_product * finest_spacing / extent);
+    if (fill.length_scale > max_length_scale)
+      throw Exception("Length scale of the noise level map fill must not exceed " + str(max_length_scale) + " mm for " +
+                      context + " (the lesser of " + str(max_noise_fill_length_scale_ratio) +
+                      " times its finest voxel spacing, " + str(finest_spacing, 6) + " mm, and " +
+                      str(max_noise_fill_scale_extent_product) +
+                      " times the square of that spacing divided by its largest padded extent, " + str(extent, 6) +
+                      " mm; got " + str(fill.length_scale) + " mm)");
+  }
   Image<float> out = Image<float>::scratch(H, "Conditioned version of \"" + std::string(in.name()) + "\"");
   ThreadedLoop(out).run(ConditionNoiseMapFunctor(in, pad, pad_lo), out);
 
@@ -513,47 +561,45 @@ Image<float> condition_noise_map(Image<float> &in,
   ThreadedLoop(out).run(ToLogNoiseFunctor(), out);
 
   size_t remaining = count_nonfinite(out);
-  ssize_t passes = 0;
   if (fwhm > 0.0) {
-    // Pass zero is the requested smoothing, which -- being a normalised convolution -- fills every
-    //   hole with any valid support inside its (much wider) kernel as a by-product. Passes one
-    //   onward are the tight imputation kernel, which erodes whatever remains one voxel at a time.
-    normalised_convolution(out, fwhm);
-    remaining = count_nonfinite(out);
-    ++passes;
-  }
-  size_t imputed = 0;
-  Image<float> previous;
-  while (remaining > 0) {
-    if (!previous.valid())
-      previous = Image<float>::scratch(H, "Previous pass of noise level map imputation");
-    threaded_copy(out, previous);
-    std::atomic<size_t> filled{0};
-    ThreadedLoop(out).run(ImputeNoiseFunctor(previous, spacing, filled), out);
-    const size_t filled_count = filled.load(std::memory_order_acquire);
-    // A pass that fills nothing means no hole has a valid neighbour; since holes shrink
-    //   monotonically, that means the map holds no valid voxel at all. Break rather than spin:
-    //   the per-voxel fallback below is what such a map is left to.
-    if (filled_count == 0)
-      break;
-    assert(filled_count <= remaining);
-    remaining -= filled_count;
-    imputed += filled_count;
-    ++passes;
-  }
-  if (passes > 0) {
-    INFO(context + ": conditioning completed in " + str(passes) + " pass(es), " + str(imputed) +
-         " voxel(s) filled by imputation");
+    if (remaining == 0) {
+      normalised_convolution(out, fwhm);
+    } else {
+      // The holes are those of the map as it stands now, before smoothing; padding that replicates
+      //   an invalid edge voxel is one of them.
+      Image<bool> hole = Image<bool>::scratch(H, "Holes of noise level map");
+      ThreadedLoop(out).run(RecordHolesFunctor(), out, hole);
+      normalised_convolution(out, fwhm);
+      ThreadedLoop(out).run(RestoreHolesFunctor(), out, hole);
+      // Ordinarily exactly the holes; but a valid voxel may also be left without support if no
+      //   other valid voxel lies within a kernel very much wider than the grid spacing, and it is
+      //   then filled alongside them.
+      remaining = count_nonfinite(out);
+    }
   }
 
   if (remaining > 0) {
-    const std::string message = context + " holds " + str(remaining) +
-                                " voxel(s) at which no noise level could be established:"
-                                " no valid estimate anywhere in the map is able to reach them,"
-                                " and no patch-derived bound is available for them";
-    if (unfilled == noise_unfilled_type::THROW)
-      throw Exception(message);
-    WARN(message + "; they are left undefined in the exported map");
+    const size_t total = size_t(out.size(0) * out.size(1) * out.size(2));
+    if (remaining == total) {
+      const std::string message = context + " holds no valid noise level at any of its " + str(total) +
+                                  " voxel(s), and no patch-derived bound is available for any of them";
+      if (unfilled == noise_unfilled_type::THROW)
+        throw Exception(message);
+      WARN(message + "; they are left undefined in the exported map");
+    } else if (remaining > 0) {
+      const NoiseFill::Report report = NoiseFill::fill(out, fill);
+      assert(report.unknowns == remaining);
+      INFO(context + ": " + str(report.unknowns) + " voxel(s) filled by least-squares extrapolation (length scale " +
+           str(fill.length_scale) + " mm; CG " + str(report.iterations) + " iteration(s), relative residual " +
+           str(report.error, 3) + (report.multigrid ? "" : ", diagonal preconditioner") + ")");
+      if (!report.converged) {
+        WARN(context + ": least-squares fill did not converge to relative residual " + str(fill.tolerance) +
+             " within " + str(report.iterations) +
+             " conjugate-gradient iteration(s)"
+             " (relative residual attained " +
+             str(report.error, 3) + "); the final iterate is used");
+      }
+    }
   }
 
   ThreadedLoop(out).run(FromLogNoiseFunctor(), out);

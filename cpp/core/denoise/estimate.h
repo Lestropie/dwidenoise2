@@ -213,7 +213,7 @@ protected:
   //   patches whose decomposition SUCCEEDED but for which the estimator located no signal/noise
   //   boundary: the imposed rank equals the available rank, MRM2023's peel-off classified every
   //   component as signal, or the noise part of a valid spectrum is identically zero. Both
-  //   populations become NaN in the noise level map and are imputed there, but conflating them in
+  //   populations become NaN in the noise level map and are filled there, but conflating them in
   //   the reporting would attribute a property of the data to a numerical failure.
   static std::atomic<ssize_t> pca_failure_counter;
   static std::atomic<ssize_t> no_threshold_counter;
