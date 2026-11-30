@@ -414,8 +414,8 @@ void run(Header &dwi,
   //   filesystem. This mirrors what dwidenoise2 does to its penultimate map, so the two-phase route
   //   (dwi2noise, then dwidenoise2 -noise_in -schedule apriori) denoises with the same map a single
   //   dwidenoise2 run would -- which is why it runs unconditionally, rather than only where the
-  //   schedule's final row requests smoothing: the imputation is part of what the other route's map
-  //   has had done to it. pad=NONE keeps the result on the (unpadded) output grid.
+  //   schedule's final row requests smoothing: the fill is part of what the other route's map has had
+  //   done to it. pad=NONE keeps the result on the (unpadded) output grid.
   // RETAIN rather than THROW: this map is an output, not the seed of a further iteration, and a
   //   configuration in which no voxel could be estimated at all is legitimately degenerate rather
   //   than a broken run.

@@ -40,7 +40,7 @@ struct Iteration {
   // Per-iteration kernel sizing (type + free parameter); replaces the former kernel_size_multiplier.
   Kernel::KernelSpec kernel;
   // Full width at half maximum, in millimetres, of the Gaussian applied while conditioning this
-  //   iteration's noise level map; zero means the conditioning performs imputation only. Isotropic,
+  //   iteration's noise level map; zero means the conditioning performs the fill only. Isotropic,
   //   so the width is a property of the anatomy rather than of the grid the map was estimated on.
   //   Only meaningful for an iteration that (re)estimates the noise level, so a non-zero value is
   //   admitted only where update_noise resolves to true; the conditioning itself takes place

@@ -861,7 +861,8 @@ void run(Header &dwi,
   // Condition the exported noise map. Nothing downstream consumes it -- this is the reconstruction
   //   pass, and the denoising has already happened -- so the change is confined to the image the
   //   user receives: no NaN reaches their file, and the voxels at which estimation failed carry a
-  //   level derived from their neighbours instead. -noise_valid is what records which those were.
+  //   level filled from the surrounding estimates instead. -noise_valid is what records which those
+  //   were.
   //   No smoothing is applied: the schedule parser forbids a non-zero smooth_noise on dwidenoise2's
   //   final row. RETAIN, because a degenerate configuration must not abort a run at the point of
   //   writing an output image.

@@ -134,12 +134,48 @@ size_t num_volumes(const Header&);
 //   exports.noise_out.
 inline bool noise_level_is_valid(const float value) { return std::isfinite(value) && value > 0.0F; }
 
+
+// Length scale (mm) of the least-squares fill of noise level map voxels holding no estimate: the
+//   distance over which the fill continues the slope of the surrounding estimates into a hole
+//   before levelling off. It was chosen by contaminating a complete noise level map from one
+//   acquisition wherever the fraction of exactly-zero samples in a zero-filled acquisition reached
+//   each of several thresholds (standing for shallow to deep zero-filling), and minimising the
+//   worst-case relative excess of the RMS log-domain error of the fill over those thresholds.
+//   Principal limitation: no genuine noise map holes were available, so the thresholds are an
+//   assumption; deep holes alone favoured about 45 mm, and shallow ones a much longer length scale.
+constexpr default_type default_noise_fill_length_scale = 64.0;
+// Bounds on the length scale l of that fill, in terms of the finest voxel spacing h of the map and
+//   the largest extent E of the grid on which the fill is solved (voxel count times spacing, along
+//   the axis on which that is greatest, the padding for interpolation included). The admitted
+//   length scales are those with
+//     l / h <= max_noise_fill_length_scale_ratio  and  (l / h) * (E / h) <= max_noise_fill_scale_extent_product.
+// The membrane term alone makes the fill's system positive definite, but for data confined to a
+//   single voxel, line or plane only weakly: the smallest eigenvalue of the operator is of the order
+//   of 1 / E^2, belonging to a field that is affine across the holes and that the thin-plate term
+//   annihilates in exact arithmetic. The rounding error of the thin-plate entries is of the order of
+//   eps * l^2 / h^4 instead, so double precision resolves the membrane term beside it only while
+//   (l / h) * (E / h) stays well below 1 / sqrt(eps), about 1e8; such operators are found to be
+//   numerically indefinite from a product of about 1.5e7. A product of at most 1e6 keeps the
+//   rounding error at least two orders of magnitude below the membrane term in the quadratic form.
+//   The margin depends on that product and not on l / h alone: a long grid narrows it. The ratio
+//   bound, far beyond any useful length scale (which is at most the extent of the map), keeps the
+//   magnitude of the entries in check on small grids as well.
+constexpr default_type max_noise_fill_length_scale_ratio = 1e4;
+constexpr default_type max_noise_fill_scale_extent_product = 1e6;
+// Parameters of the least-squares fill performed by condition_noise_map(); see the commentary there.
+struct NoiseFillParameters {
+  // mm, finite, >= 0, and within both of the bounds above
+  default_type length_scale = default_noise_fill_length_scale;
+  default_type tolerance = 1e-8;                               // CG relative residual
+  ssize_t max_iterations = 0;                                  // 0: solver default
+};
+
 // Make a noise level map fit to be used: pad it for interpolation, and guarantee that every voxel
 //   of it holds a usable noise level.
 //
 // Conditioning is performed on log(sigma^2), and this is the only place in the software at which
-//   that domain appears. Both operations below -- the Gaussian smoothing and the imputation -- are
-//   linear filters, and applying a linear filter to log(sigma^2) rather than to sigma is what makes
+//   that domain appears. Both operations below -- the Gaussian smoothing and the fill -- are linear
+//   in the map, and applying a linear operation to log(sigma^2) rather than to sigma is what makes
 //   them well posed:
 //
 // - Power-invariance. The map stores sigma, the estimator produces sigma^2, and the eigenvalue
@@ -166,7 +202,7 @@ inline bool noise_level_is_valid(const float value) { return std::isfinite(value
 //   iterations is log sigma. Log-domain smoothing commutes with that update; arithmetic smoothing
 //   does not.
 // - Positivity by construction. exp() of anything finite is positive, so no combination of
-//   filtering, imputation or interpolation can emit a zero or negative sigma into a map that is
+//   filtering, filling or interpolation can emit a zero or negative sigma into a map that is
 //   subsequently cubic-interpolated.
 //
 // The counter-argument, stated honestly: if the intent were to POOL the variance of a genuinely
@@ -177,10 +213,41 @@ inline bool noise_level_is_valid(const float value) { return std::isfinite(value
 //   within-kernel spread s: below 0.1% from estimator noise alone, a few percent where the true
 //   field varies steeply within the kernel. Small, systematic, and always downward.
 //
-
+// The fill. A voxel holding no valid level (a "hole") is given the value that minimises, over the
+//   holes alone and with every valid voxel held fixed at its value as a hard constraint, the energy
+//
+//     E(u) = sum_membrane ((u_{i+e_a} - u_i) / h_a)^2
+//          + l^2 [ sum_pure ((u_{i-e_a} - 2 u_i + u_{i+e_a}) / h_a^2)^2
+//                + 2 sum_mixed ((u_{i+e_a+e_b} - u_{i+e_a} - u_{i+e_b} + u_i) / (h_a h_b))^2 ]
+//
+//   of u = log(sigma^2), where h_a is the voxel spacing of axis a and l the length scale of
+//   NoiseFillParameters, both in millimetres. The membrane sum runs over every face-adjacent pair of
+//   voxels, the pure sum over every three consecutive voxels along an axis, and the mixed sum over
+//   every 2x2 cell in every pair of axes. A term is included only if every voxel it references lies
+//   within the (padded) grid: natural boundary conditions, with no clamping, mirroring or
+//   extrapolation of a stencil at a face. All holes are solved for at once, as one sparse symmetric
+//   positive definite system, by preconditioned conjugate gradients. Why this form:
+// - The bracketed thin-plate term is the full squared Hessian. It is zero for every affine field, so
+//   with a large length scale a hole continues the slope of the data around it, including into a
+//   hole that reaches a face of the grid. The squared Laplacian, which might seem the obvious
+//   alternative, is not: under natural boundary conditions it vanishes for every harmonic field, and
+//   continuing data into a hole at the edge of the grid then becomes ill-posed.
+// - The membrane term is always present at unit weight. It alone makes the system positive definite
+//   whenever the map holds any valid voxel at all; the thin-plate term alone is singular, for
+//   instance for data confined to one plane.
+// - With l = 0 the fill is discrete-harmonic: every hole value is a positive weighted mean of its
+//   face neighbours, so the fill obeys the maximum principle and cannot leave the range of the data.
+//   As l grows, the slope of the data is carried into a hole and decays over a distance of about l.
+// - A hole whose stencils all lie inside the grid, surrounded by an affine field, is filled with
+//   that field exactly, whatever l.
+// - The energy is stated in millimetres, so scaling every spacing and l by one factor leaves the
+//   fill unchanged: it is a property of the anatomy, not of the grid the map was estimated on.
+// - Valid voxels are never altered by the fill, and the fill is never decided by the smoothing:
+//   the holes are recorded before smoothing, and returned to the invalid state after it, so that
+//   smoothing touches valid voxels only and every hole is decided by the solve.
 enum class noise_pad_type{ PAD, NONE };
-// What to do with a voxel that no mechanism could fill: one with no valid voxel anywhere in the map
-//   to reach it, and no patch-derived bound of its own.
+// What to do with a voxel that cannot be filled: in a map holding no valid voxel anywhere, with no
+//   patch-derived bound available either.
 // - THROW: the map is to seed a subsequent iteration's variance-stabilising transform, so it must
 //   be usable; a wholly unfillable one is a broken run.
 // - RETAIN: the map is only being exported. Leaving the NaN visible is right there, because a
@@ -196,10 +263,18 @@ enum class noise_unfilled_type { THROW, RETAIN };
 //   which the map is smoothed once conditioned; zero (the default) bypasses smoothing entirely.
 //   Expressing the width in millimetres rather than in voxels makes the extent of the smoothing a
 //   property of the anatomy rather than of the grid the map happens to be estimated on, which for
-//   an iterative schedule differs from one iteration to the next. Note that smoothing is no longer
-//   the only thing this function does, nor a precondition for it doing anything: the imputation
-//   below runs whether or not a width was requested.
+//   an iterative schedule differs from one iteration to the next. Smoothing is applied to the valid
+//   voxels only, and the fill runs whether or not a width was requested.
 // "context" names the map in any message this function emits.
+// "fill" parameterises the fill of the holes. A negative or non-finite length scale, a tolerance
+//   that is not finite and positive, or a negative iteration limit throws, whether or not the map
+//   has a hole. So does a length scale l beyond either bound stated with
+//   max_noise_fill_length_scale_ratio, which admit
+//     l <= h * min(max_noise_fill_length_scale_ratio, max_noise_fill_scale_extent_product * h / E)
+//   with h the finest voxel spacing of "in", and E its largest extent along any axis once padded:
+//   by the padding actually applied, but by no less than the interpolation margin of two voxels
+//   either side whatever "pad" is, so that the admitted length scales do not depend on it. The
+//   values of a map without a hole do not depend on "fill" at all.
 //
 // POSTCONDITION, asserted: for impute == NONE with unfilled == THROW, the returned map is finite
 //   and strictly positive at every voxel, padding included. That is what Interp::Cubic and
@@ -209,7 +284,8 @@ Image<float> condition_noise_map(Image<float> &in,
                                  const default_type fwhm = 0.0,
                                  const Header *coverage = nullptr,
                                  const noise_unfilled_type unfilled = noise_unfilled_type::THROW,
-                                 const std::string &context = "the estimated noise level map");
+                                 const std::string &context = "the estimated noise level map",
+                                 const NoiseFillParameters &fill = NoiseFillParameters());
 
 // Report the number of voxels of a noise level map at which no valid noise level was estimated and
 //   which were consequently filled from their neighbours, escalating from INFO to WARN by the same
