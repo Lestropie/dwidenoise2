@@ -161,12 +161,14 @@ protected:
   // Some data can only be written in a thread-safe manner
   static std::mutex mutex;
 
+  static std::atomic<ssize_t> no_data_counter;
   static std::atomic<ssize_t> pca_failure_counter;
 
   void load_data(Image<F> &image);
 };
 
 template <typename F> std::mutex Estimate<F>::mutex;
+template <typename F> std::atomic<ssize_t> Estimate<F>::no_data_counter;
 template <typename F> std::atomic<ssize_t> Estimate<F>::pca_failure_counter;
 
 } // namespace MR::Denoise

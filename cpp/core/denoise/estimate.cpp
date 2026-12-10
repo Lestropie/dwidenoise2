@@ -64,6 +64,7 @@ Estimate<F>::Estimate(const Image<F> &image,
       exports(exports) {
   // If input image is > 4D, should have been preconditioned into 4D
   assert(image.ndim() == 4);
+  no_data_counter.store(0, std::memory_order_release);
   pca_failure_counter.store(0, std::memory_order_release);
   allocate_partition_storage();
 }
@@ -178,6 +179,12 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
   XtX.fill(std::numeric_limits<F>::signaling_NaN());
   s.fill(std::numeric_limits<default_type>::signaling_NaN());
 #endif
+
+  if (n == 0) {
+    threshold = Estimator::Result();
+    no_data_counter.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
 
   load_data(dwi);
   assert(X.leftCols(n).allFinite());
@@ -314,9 +321,13 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
 }
 
 template <typename F> void Estimate<F>::report_warnings() const {
-  const ssize_t count = pca_failure_counter.load(std::memory_order_acquire);
-  if (count > 0) {
-    WARN("A total of " + str(count) + " PCA kernels failed to converge");
+  const ssize_t no_data_count = no_data_counter.load(std::memory_order_acquire);
+  if (no_data_count > 0) {
+    WARN("A total of " + str(no_data_count) + " PCA kernels had no input data");
+  }
+  const ssize_t pca_failure_count = pca_failure_counter.load(std::memory_order_acquire);
+  if (pca_failure_count > 0) {
+    WARN("A total of " + str(pca_failure_count) + " PCA kernels failed to converge");
   }
 }
 
