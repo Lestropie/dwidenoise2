@@ -72,12 +72,21 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
 
   Estimate<F>::operator()(dwi);
 
+  const ssize_t n = Estimate<F>::patch.voxels.size();
+  if (n == 0) {
+    if (Estimate<F>::exports.variance_removed.valid()) {
+      auto ss_index = Estimate<F>::subsample->in2ss({dwi.index(0), dwi.index(1), dwi.index(2)});
+      assign_pos_of(ss_index, 0, 3).to(Estimate<F>::exports.variance_removed);
+      Estimate<F>::exports.variance_removed.value() = std::numeric_limits<float>::quiet_NaN();
+    }
+    return;
+  }
+
   if (Estimate<F>::partitioned()) {
     recon_partitioned(dwi, out);
     return;
   }
 
-  const ssize_t n = Estimate<F>::patch.voxels.size();
   const ssize_t r = std::min(Estimate<F>::m, n);
   const ssize_t rz = rank_zero(Estimate<F>::m, n, Estimate<F>::preconditioner_rank);
   const ssize_t rnz = rank_nonzero(Estimate<F>::m, n, Estimate<F>::preconditioner_rank);
@@ -311,8 +320,8 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
 
 template <typename F> void Recon<F>::recon_partitioned(Image<F> &dwi, Image<F> &out) {
   using MatrixType = typename Estimate<F>::MatrixType;
-  const ssize_t P = Estimate<F>::active_partitioning().num_partitions();
   const ssize_t n = Estimate<F>::patch.voxels.size();
+  const ssize_t P = Estimate<F>::active_partitioning().num_partitions();
   const ssize_t centre = Estimate<F>::patch.centre_index;
   const bool valid = bool(Estimate<F>::threshold);
   const double sigma2 = Estimate<F>::threshold.sigma2;
