@@ -168,6 +168,50 @@ template <typename T> Image<bool> generate_mask(Image<T> &image) {
   return mask;
 }
 
+// Quiet NaN of the image value type, used to fill voxels excluded from the mask.
+//   For complex types both components are NaN
+//   (std::numeric_limits<std::complex<>>::quiet_NaN() is not specialised and would yield zero).
+template <typename T> T quiet_nan() {
+  if constexpr (is_complex<T>::value) {
+    using R = typename T::value_type;
+    return T(std::numeric_limits<R>::quiet_NaN(), std::numeric_limits<R>::quiet_NaN());
+  } else {
+    return std::numeric_limits<T>::quiet_NaN();
+  }
+}
+
+// Per-spatial-voxel functor for ThreadedLoop over the 3-D mask:
+//   for every voxel excluded from the mask,
+//   copy all volumes of the input image into the output image unmodified.
+//   Voxels within the mask are left untouched.
+// Input and output must share the same dimensions
+//   (including any supra-4D axes; no serialisation is involved).
+template <typename T> class InjectExcludedFunctor {
+public:
+  InjectExcludedFunctor(Image<T> &input, Image<T> &output) : input(input), output(output) {}
+  void operator()(Image<bool> &mask) {
+    if (mask.value())
+      return;
+    assign_pos_of(mask, 0, 3).to(input, output);
+    for (auto l = Loop(input, 3)(input, output); l; ++l)
+      output.value() = input.value();
+  }
+
+private:
+  Image<T> input;
+  Image<T> output;
+};
+
+// Restore the original input data within those voxels excluded from the mask;
+//   these voxels were not processed (and were filled with NaN throughout preconditioning),
+//   so the output should reproduce the input there.
+template <typename T> void inject_excluded(Image<T> &input, Image<T> &output, Image<bool> &mask) {
+  assert(dimensions_match(input, output));
+  assert(dimensions_match(input, mask, 0, 3));
+  ThreadedLoop("Restoring input data in voxels excluded from processing", mask)
+      .run(InjectExcludedFunctor<T>(input, output), mask);
+}
+
 //template <typename T> typename std::enable_if<is_complex<T>::value, Image<bool>>::type generate_mask(Image<T> &image) {
 //  Header H(image);
 //  H.ndim() = 3;

@@ -33,6 +33,7 @@
 #include "interp/cubic.h"
 #include "transform.h"
 
+#include "denoise/mask.h"
 #include "denoise/precondition/vst.h"
 
 using namespace MR::App;
@@ -79,6 +80,7 @@ public:
 
 template <typename T>
 Preconditioner<T>::Preconditioner(Image<T> &image,
+                                  Image<bool> &mask,
                                   const Demodulation &demodulation,
                                   const demean_type demean,
                                   Image<float> &vst_noise,
@@ -88,7 +90,8 @@ Preconditioner<T>::Preconditioner(Image<T> &image,
       H_out(image),                //
       num_volume_groups(1),        //
       noise_model(noise_model),    //
-      vst_noise_image(vst_noise) { //
+      vst_noise_image(vst_noise),  //
+      mask_image (mask) {          //
 
   for (ssize_t axis = 4; axis != H_in.ndim(); ++axis) {
     num_volume_groups *= H_in.size(axis);
@@ -115,7 +118,7 @@ Preconditioner<T>::Preconditioner(Image<T> &image,
     H_serialise.datatype() = DataType::from<uint32_t>();
     H_serialise.datatype().set_byte_order_native();
     H_serialise.transform().setIdentity();
-    serialise_image = Image<uint32_t>::scratch(                                     //
+    serialise_image = Image<uint32_t>::scratch(                                    //
         H_serialise,                                                               //
         "Scratch image for serialising non-spatial indices into Casorati matrix"); //
 
@@ -260,6 +263,8 @@ template <typename T> void Preconditioner<T>::update_phase(Image<T> &input) {
       for (const ssize_t v : temporal_subset)
         schedule(v);
     }
+    // TODO mask_image could be passed to the estimator here,
+    //   so that voxels with invalid data are excluded from the background phase fit
     apc(input, vst_noise_image, phase_image, serialise_image, plan);
     for (ssize_t v = 0; v != num_volumes; ++v)
       if (plan[v].estimate)
@@ -410,6 +415,13 @@ void Preconditioner<T>::serialise_and_stabilise(Image<T> &input,
 
 namespace detail {
 
+// Is the voxel at the spatial position of "position" within the mask of valid data?
+//   An invalid mask image (no mask set) admits every voxel.
+template <class ImageType> bool voxel_in_mask(Image<bool> &mask, const ImageType &position) {
+  assign_pos_of(position, 0, 3).to(mask);
+  return mask.value();
+}
+
 // One spatial voxel per invocation: serialise + stabilise the voxel's volume column and write its
 //   per-group stabilised-domain mean(s). Mirrors the former serial body of
 //   Preconditioner::compute_means (see there and the passages it references for the subset /
@@ -422,6 +434,7 @@ public:
         phase(pre.phase_image),
         serialise(pre.serialise_image),
         mean(pre.vst_mean_image),
+        mask(pre.mask_image),
         transform(input),
         subsampled(!pre.temporal_subset.empty()),
         neff(subsampled ? ssize_t(pre.temporal_subset.size()) : pre.H_out.size(3)),
@@ -439,8 +452,21 @@ public:
   }
 
   void operator()(Image<T> &input) {
-    pre.serialise_and_stabilise(input, phase, serialise, transform, vst ? &vst.value() : nullptr, data);
     assign_pos_of(input, 0, 3).to(mean);
+    // Voxels excluded from the mask are NaN-filled by the forward transform,
+    //   so no stabilised-domain mean is required (nor meaningful) there
+    if (!voxel_in_mask(mask, input)) {
+      if (mean.ndim() == 3) {
+        mean.value() = quiet_nan<T>();
+      } else {
+        for (ssize_t group = 0; group != mean.size(3); ++group) {
+          mean.index(3) = group;
+          mean.value() = quiet_nan<T>();
+        }
+      }
+      return;
+    }
+    pre.serialise_and_stabilise(input, phase, serialise, transform, vst ? &vst.value() : nullptr, data);
     if (mean.ndim() == 3) {
       T sum(T(0));
       for (ssize_t idx = 0; idx != neff; ++idx)
@@ -466,6 +492,7 @@ private:
   Image<cfloat> phase;
   Image<uint32_t> serialise;
   Image<T> mean;
+  Image<bool> mask;
   Transform transform;
   std::optional<Interp::Cubic<Image<float>>> vst;
   bool subsampled;
@@ -485,6 +512,7 @@ public:
         phase(pre.phase_image),
         serialise(pre.serialise_image),
         mean(pre.vst_mean_image),
+        mask(pre.mask_image),
         transform(input),
         data(pre.H_out.size(3)) {
     if (pre.vst_noise_image.valid())
@@ -492,6 +520,16 @@ public:
   }
 
   void operator()(Image<T> &input, Image<T> &output) {
+    // Voxels excluded from the mask: no transform; fill every emitted volume with NaN
+    //   (output.size(3) is m' while a temporal subset is active)
+    if (!voxel_in_mask(mask, input)) {
+      for (ssize_t k = 0; k != output.size(3); ++k) {
+        output.index(3) = k;
+        output.value() = quiet_nan<T>();
+      }
+      return;
+    }
+
     // Steps 1 & 2: serialise, phase demodulation, variance-stabilising transform
     pre.serialise_and_stabilise(input, phase, serialise, transform, vst ? &vst.value() : nullptr, data);
 
@@ -539,6 +577,7 @@ private:
   Image<cfloat> phase;
   Image<uint32_t> serialise;
   Image<T> mean;
+  Image<bool> mask;
   Transform transform;
   std::optional<Interp::Cubic<Image<float>>> vst;
   Eigen::Array<T, Eigen::Dynamic, 1> data;
@@ -561,6 +600,7 @@ public:
         phase(pre.phase_image),
         serialise(pre.serialise_image),
         mean(pre.vst_mean_image),
+        mask(pre.mask_image),
         transform(input),
         use_mean(use_mean),
         num_groups(num_groups),
@@ -575,6 +615,16 @@ public:
   }
 
   void operator()(Image<T> &input, Image<T> &output) {
+
+    // Voxels excluded from the mask: no reversal; fill every output volume
+    //   (across all supra-spatial axes of the original layout) with NaN.
+    //   The caller is responsible for restoring the original input data within these voxels
+    //   once denoising is complete (see inject_excluded()).
+    if (!voxel_in_mask(mask, input)) {
+      for (auto l = Loop(output, 3)(output); l; ++l)
+        output.value() = quiet_nan<T>();
+      return;
+    }
 
     for (ssize_t v = 0; v != pre.H_out.size(3); ++v) {
       input.index(3) = v;
@@ -692,6 +742,7 @@ private:
   Image<cfloat> phase;
   Image<uint32_t> serialise;
   Image<T> mean;
+  Image<bool> mask;
   Transform transform;
   std::optional<Interp::Cubic<Image<float>>> vst;
   bool use_mean;
