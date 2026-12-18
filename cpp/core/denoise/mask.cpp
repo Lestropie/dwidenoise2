@@ -119,6 +119,21 @@ template <typename T> Image<bool> generate_mask(Image<T> &image) {
   return mask;
 }
 
+template <typename T> void InjectExcludedFunctor<T>::operator()(Image<bool> &mask) {
+  if (mask.value())
+    return;
+  assign_pos_of(mask, 0, 3).to(input, output);
+  for (auto l = Loop(input, 3)(input, output); l; ++l)
+    output.value() = input.value();
+}
+
+template <typename T> void inject_excluded(Image<T> &input, Image<T> &output, Image<bool> &mask) {
+  assert(dimensions_match(input, output));
+  assert(dimensions_match(input, mask, 0, 3));
+  ThreadedLoop("Restoring input data in voxels excluded from processing", mask)
+      .run(InjectExcludedFunctor<T>(input, output), mask);
+}
+
 //template <typename T> typename std::enable_if<is_complex<T>::value, Image<bool>>::type generate_mask(Image<T> &image) {
 //  Header H(image);
 //  H.ndim() = 3;
@@ -191,5 +206,15 @@ template Image<bool> generate_mask(Image<float> &);
 template Image<bool> generate_mask(Image<double> &);
 template Image<bool> generate_mask(Image<cfloat> &);
 template Image<bool> generate_mask(Image<cdouble> &);
+
+template class InjectExcludedFunctor<float>;
+template class InjectExcludedFunctor<double>;
+template class InjectExcludedFunctor<cfloat>;
+template class InjectExcludedFunctor<cdouble>;
+
+template void inject_excluded(Image<float> &, Image<float> &, Image<bool> &);
+template void inject_excluded(Image<double> &, Image<double> &, Image<bool> &);
+template void inject_excluded(Image<cfloat> &, Image<cfloat> &, Image<bool> &);
+template void inject_excluded(Image<cdouble> &, Image<cdouble> &, Image<bool> &);
 
 } // namespace MR::Denoise

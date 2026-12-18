@@ -82,6 +82,7 @@ public:
   //   documents this), leaving orig_transform() uninitialised. Pass an empty matrix when the
   //   image has no gradient table; demean_type::SHELLS is then refused.
   Preconditioner(Image<T> &image,
+                 Image<bool> &mask,
                  const Demodulation &demodulation,
                  const demean_type demean,
                  Image<float> &vst_noise,
@@ -192,11 +193,6 @@ public:
   //   components to the final exported rank maps.
   ssize_t partition_null_rank() const;
 
-  bool noop() const {
-    return (temporal_subset.empty() && num_volume_groups == 1 && !phase_image.valid() && !vst_mean_image.valid() &&
-            !vst_noise_image.valid());
-  }
-
 private:
   const Header H_in;
   Header H_out;
@@ -259,6 +255,8 @@ private:
   std::vector<ssize_t> index2shell;
   std::vector<ssize_t> index2group;
   Image<T> vst_mean_image;
+  // Mask of voxels with valid data
+  Image<bool> mask_image;
 
   // Serialise this voxel's volumes into "data", applying phase demodulation and,
   //   where a noise level is available, the forward variance-stabilising transform.

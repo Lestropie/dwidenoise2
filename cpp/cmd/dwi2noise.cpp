@@ -283,7 +283,7 @@ void run(Header &dwi,
   //   the effective receive-channel count is instead inferred from the header key-values.
   std::shared_ptr<NoiseModel::Base> noise_model = make_noise_model(is_complex<T>::value, dwi);
 
-  Preconditioner<T> preconditioner(input, demodulation, demean, user_vst_image, noise_model, grad);
+  Preconditioner<T> preconditioner(input, mask, demodulation, demean, user_vst_image, noise_model, grad);
   // Cold adaptive-phase-correction solves within the noise-estimation iterations below are
   //   bootstraps: the final iteration re-estimates at native resolution the phase of every volume
   //   it uses, so they may be solved on a 2x-downsampled grid. Cleared before that final iteration
