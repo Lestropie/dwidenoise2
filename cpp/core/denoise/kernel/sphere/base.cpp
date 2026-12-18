@@ -15,7 +15,7 @@
  * governing permissions and limitations under the License.
  */
 
-#include "denoise/kernel/sphere_base.h"
+#include "denoise/kernel/sphere/base.h"
 
 #include <algorithm>
 #include <cmath>

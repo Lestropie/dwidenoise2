@@ -15,29 +15,39 @@
  * governing permissions and limitations under the License.
  */
 
-#include "denoise/kernel/sphere_rank_adaptive.h"
+#include "denoise/kernel/sphere/rmse.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "interp/linear.h"
 
 namespace MR::Denoise::Kernel {
 
-SphereRankAdaptive::SphereRankAdaptive(const Header &voxel_grid,
-                                       const std::array<ssize_t, 3> &subsample_factors,
-                                       const Image<float> &rank_per_mm,
-                                       const ssize_t effective_num_volumes,
-                                       const ssize_t num_nulls)
-    : SphereBase(voxel_grid, subsample_factors, SphereBase::compute_max_radius(voxel_grid, 2 * effective_num_volumes)),
+SphereRMSE::SphereRMSE(const Header &voxel_grid,
+                       const std::array<ssize_t, 3> &subsample_factors,
+                       const Image<float> &rank_per_mm,
+                       const ssize_t effective_num_volumes,
+                       const default_type rmse_tolerance,
+                       const predicted_rmse_func &predicted_rmse,
+                       const ssize_t num_nulls,
+                       const default_type cap_multiplier)
+    : SphereBase(
+          voxel_grid,
+          subsample_factors,
+          SphereBase::compute_max_radius(voxel_grid, ssize_t(std::ceil(cap_multiplier * effective_num_volumes)))),
       rank_per_mm(rank_per_mm),
       num_volumes(effective_num_volumes),
-      num_nondegenerate(std::max<ssize_t>(1, effective_num_volumes - num_nulls)) {}
+      num_nondegenerate(std::max<ssize_t>(1, effective_num_volumes - num_nulls)),
+      rmse_tolerance(rmse_tolerance),
+      cap_multiplier(cap_multiplier),
+      predicted_rmse(predicted_rmse) {}
 
-Data SphereRankAdaptive::operator()(const Voxel::index_type &pos) const {
+Data SphereRMSE::operator()(const Voxel::index_type &pos) const {
   assert(mask_image.valid());
   const Eigen::Vector3d realpos(voxel2real(pos));
-  // For thread-safety
-  default_type local_rank_per_mm (default_type(0));
+  // Signal-rank density at this location (ranks per mm of kernel radius), from a prior iteration.
+  default_type local_rank_per_mm(default_type(0));
   {
     Interp::Linear<Image<float>> interp(rank_per_mm);
     interp.scanner(realpos);
@@ -49,20 +59,20 @@ Data SphereRankAdaptive::operator()(const Voxel::index_type &pos) const {
   Image<bool> mask(mask_image);
   Data result(realpos, centre_index);
   auto table_it = shared->begin();
-  // Here it's best to keep track of both the squared radius and the radius;
-  //   they are used for different purposes
-  default_type max_sq_distance (default_type(0));
+  default_type max_sq_distance(default_type(0));
+  const ssize_t cap_voxels = ssize_t(std::ceil(cap_multiplier * num_volumes));
   while (table_it != shared->end()) {
-    // Defining feature for this kernel:
-    // Set the kernel size in such a way that it should be large enough
-    //   that if one were to remove the signal components,
-    //   the remaining noise section would be square.
-    // The volume-space extent of that noise section is the non-degenerate count
-    //   (m' minus the demeaning-regressed directions), not m' itself.
-    if (std::isfinite(result.max_distance) &&
-        result.voxels.size() >= (num_nondegenerate + (local_rank_per_mm * result.max_distance)) &&
-        table_it->sq_distance != max_sq_distance)
-      break;
+    // Stopping test, evaluated only at shell boundaries (so tied distances are kept together):
+    //   grow at least to the square noise block (n >= m + r), then stop once the predicted noise
+    //   estimate is precise enough, or the hard voxel cap is reached.
+    if (std::isfinite(result.max_distance) && table_it->sq_distance != max_sq_distance) {
+      const default_type r = local_rank_per_mm * result.max_distance;
+      const ssize_t n = ssize_t(result.voxels.size());
+      const bool at_least_square = (default_type(n) >= num_nondegenerate + r);
+      if (at_least_square &&
+          (n >= cap_voxels || predicted_rmse(num_volumes, n, r) <= rmse_tolerance))
+        break;
+    }
     const Voxel::index_type voxel({pos[0] + table_it->index[0],   //
                                    pos[1] + table_it->index[1],   //
                                    pos[2] + table_it->index[2]}); //

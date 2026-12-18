@@ -19,7 +19,7 @@
 
 #include "denoise/denoise.h"
 #include "denoise/kernel/data.h"
-#include "denoise/kernel/sphere_base.h"
+#include "denoise/kernel/sphere/base.h"
 #include "header.h"
 #include "mutexprotected.h"
 

@@ -15,7 +15,7 @@
  * governing permissions and limitations under the License.
  */
 
-#include "denoise/kernel/sphere_radius.h"
+#include "denoise/kernel/sphere/radius.h"
 
 #include <algorithm>
 #include <iterator>

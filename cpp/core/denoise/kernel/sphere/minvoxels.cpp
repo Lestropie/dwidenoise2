@@ -15,7 +15,7 @@
  * governing permissions and limitations under the License.
  */
 
-#include "denoise/kernel/sphere_minvoxels.h"
+#include "denoise/kernel/sphere/minvoxels.h"
 
 namespace MR::Denoise::Kernel {
 
