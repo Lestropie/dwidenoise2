@@ -23,10 +23,10 @@
 #include "denoise/denoise.h"
 #include "denoise/kernel/base.h"
 #include "denoise/kernel/cuboid.h"
-#include "denoise/kernel/sphere_minvoxels.h"
-#include "denoise/kernel/sphere_radius.h"
-#include "denoise/kernel/sphere_rank_adaptive.h"
-#include "denoise/kernel/sphere_rmse.h"
+#include "denoise/kernel/sphere/minvoxels.h"
+#include "denoise/kernel/sphere/radius.h"
+#include "denoise/kernel/sphere/rank_adaptive.h"
+#include "denoise/kernel/sphere/rmse.h"
 #include "math/math.h"
 
 namespace MR::Denoise::Kernel {
