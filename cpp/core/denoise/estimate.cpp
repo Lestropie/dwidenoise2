@@ -183,6 +183,7 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
   if (n == 0) {
     threshold = Estimator::Result();
     no_data_counter.fetch_add(1, std::memory_order_relaxed);
+    write_empty_patch_exports(voxel);
     return;
   }
 
@@ -316,6 +317,26 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
       } else {
         exports.add_eigenspectrum(s);
       }
+    }
+  }
+}
+
+// Every per-patch export of the estimation, at processed position "voxel", for a patch with no
+//   members (see the explanation accompanying the declaration). -patchcount and the eigenspectra
+//   are not written: a patch with no members contributes to neither.
+template <typename F> void Estimate<F>::write_empty_patch_exports(const Kernel::Voxel::index_type &voxel) {
+  constexpr float NaN = std::numeric_limits<float>::quiet_NaN();
+  auto ss_index = subsample->in2ss(voxel);
+  for (Image<float> *image : {&exports.noise_out, &exports.lamplus, &exports.max_dist}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index).to(*image);
+      image->value() = NaN;
+    }
+  }
+  for (Image<uint16_t> *image : {&exports.rank_pcanonzero, &exports.rank_input, &exports.voxelcount}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index).to(*image);
+      image->value() = 0;
     }
   }
 }

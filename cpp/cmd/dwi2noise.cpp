@@ -285,7 +285,7 @@ void run(Header &dwi,
   std::shared_ptr<NoiseModel::Base> noise_model = make_noise_model(is_complex<T>::value);
 
   Preconditioner<T> preconditioner(input, mask, demodulation, demean, user_vst_image, noise_model, grad);
-  // Cold adaptive-phase-correctzion solves within the noise-estimation iterations below are
+  // Cold adaptive-phase-correction solves within the noise-estimation iterations below are
   //   bootstraps: the final iteration re-estimates at native resolution the phase of every volume
   //   it uses, so they may be solved on a 2x-downsampled grid. Cleared before that final iteration
   //   (and never set for a single-row schedule, which has no such iterations).

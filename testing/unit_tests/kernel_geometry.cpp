@@ -16,7 +16,7 @@
  */
 
 // Geometry of the patches returned by the sliding-window kernels: the physical distances recorded
-//   for each member voxel.
+//   for each member voxel, and the index of the patch's centre voxel in the presence of a mask.
 
 #include <algorithm>
 #include <array>
@@ -28,6 +28,7 @@
 #include "datatype.h"
 #include "denoise/kernel/cuboid.h"
 #include "denoise/kernel/data.h"
+#include "denoise/kernel/sphere_radius.h"
 #include "denoise/kernel/voxel.h"
 #include "header.h"
 #include "image.h"
@@ -38,6 +39,7 @@
 using MR::default_type;
 using MR::Denoise::Kernel::Cuboid;
 using MR::Denoise::Kernel::Data;
+using MR::Denoise::Kernel::SphereFixedRadius;
 using MR::Denoise::Kernel::Voxel;
 
 namespace {
@@ -82,6 +84,18 @@ MR::Image<bool> make_mask(const MR::Header &H) {
   return mask;
 }
 
+void exclude(MR::Image<bool> &mask, const Voxel::index_type &voxel) {
+  MR::assign_pos_of(voxel).to(mask);
+  mask.value() = false;
+}
+
+// Whether the patch reports as its centre the member voxel located at "pos"
+bool centre_is(const Data &patch, const Voxel::index_type &pos) {
+  return patch.centre_index >= 0                              //
+         && patch.centre_index < ssize_t(patch.voxels.size()) //
+         && (patch.voxels[patch.centre_index].index == pos).all();
+}
+
 const Voxel::index_type centre_pos(3, 3, 3);
 
 // Every member of a cuboid patch records its squared distance from the patch centre in mm^2, on a
@@ -107,10 +121,119 @@ void test_cuboid_distances() {
               "the cuboid patch radius is the distance to its corner in mm");
 }
 
+// A cuboid patch is traversed with the offset along axis 0 varying fastest, so for a 3x3x3 patch
+//   with nothing excluded the centre voxel is member 13 of 27. Voxels excluded by the mask are
+//   omitted from the patch, so wherever any voxel preceding the centre in that traversal is excluded
+//   the centre voxel is found at a lower index; and if the centre voxel is itself excluded it is
+//   absent from the patch altogether.
+void test_cuboid_centre_index() {
+  const MR::Header H = make_header();
+  {
+    MR::Image<bool> mask = make_mask(H);
+    Cuboid kernel(H, no_subsampling, {3, 3, 3});
+    kernel.set_mask(mask);
+    const Data patch = kernel(centre_pos);
+    check(patch.centre_index == 13, "unmasked 3x3x3 cuboid: the centre voxel is member 13");
+    check(centre_is(patch, centre_pos), "unmasked cuboid: centre index locates the centre voxel");
+  }
+  {
+    // Offsets (-1,-1,-1) and (0,-1,0) both precede the centre in the traversal
+    MR::Image<bool> mask = make_mask(H);
+    exclude(mask, Voxel::index_type(2, 2, 2));
+    exclude(mask, Voxel::index_type(3, 2, 3));
+    Cuboid kernel(H, no_subsampling, {3, 3, 3});
+    kernel.set_mask(mask);
+    const Data patch = kernel(centre_pos);
+    check(patch.voxels.size() == 25, "two excluded voxels are absent from the cuboid patch");
+    check(centre_is(patch, centre_pos), "centre index locates the centre voxel when voxels preceding it are excluded");
+    check(!(patch.voxels[13].index == centre_pos).all(),
+          "with voxels preceding it excluded, the centre voxel is no longer member 13");
+  }
+  {
+    // Exclude the 13 voxels that precede the centre, and one that follows it: the patch then holds
+    //   13 members, so index 13 would lie beyond its end
+    MR::Image<bool> mask = make_mask(H);
+    for (ssize_t y = 2; y <= 4; ++y)
+      for (ssize_t x = 2; x <= 4; ++x)
+        exclude(mask, Voxel::index_type(x, y, 2));
+    for (ssize_t x = 2; x <= 4; ++x)
+      exclude(mask, Voxel::index_type(x, 2, 3));
+    exclude(mask, Voxel::index_type(2, 3, 3));
+    exclude(mask, Voxel::index_type(4, 3, 3));
+    Cuboid kernel(H, no_subsampling, {3, 3, 3});
+    kernel.set_mask(mask);
+    const Data patch = kernel(centre_pos);
+    check(patch.voxels.size() == 13, "fourteen excluded voxels are absent from the cuboid patch");
+    check(centre_is(patch, centre_pos),
+          "centre index locates the centre voxel when more than half of the cuboid is excluded");
+    check(patch.centre_index == 0, "the centre voxel is the first member when every voxel preceding it is excluded");
+  }
+  {
+    MR::Image<bool> mask = make_mask(H);
+    exclude(mask, centre_pos);
+    Cuboid kernel(H, no_subsampling, {3, 3, 3});
+    kernel.set_mask(mask);
+    const Data patch = kernel(centre_pos);
+    check(patch.voxels.size() == 26, "an excluded centre voxel is absent from the cuboid patch");
+    check(patch.centre_index == -1, "an excluded centre voxel is reported as absent from the cuboid patch");
+  }
+  {
+    // At the image corner the cuboid is reflected inward rather than truncated: offset -1 along an
+    //   axis is mapped to index 2 rather than -1. Such a reflected voxel nevertheless retains its
+    //   position in the traversal, preceding the centre, so excluding it must still shift the centre
+    //   index. Both (2,0,0) (offset (-1,0,0)) and (0,0,2) (offset (0,0,-1)) are reflected voxels
+    //   preceding the centre.
+    MR::Image<bool> mask = make_mask(H);
+    exclude(mask, Voxel::index_type(2, 0, 0));
+    exclude(mask, Voxel::index_type(0, 0, 2));
+    Cuboid kernel(H, no_subsampling, {3, 3, 3});
+    kernel.set_mask(mask);
+    const Voxel::index_type corner(0, 0, 0);
+    const Data patch = kernel(corner);
+    check(patch.voxels.size() == 25,
+          "two excluded reflected voxels are absent from the cuboid patch at the image corner");
+    check(patch.centre_index == 11, "excluding reflected voxels that precede the centre shifts the centre index");
+    check(centre_is(patch, corner), "centre index locates the centre voxel of a patch at the image corner");
+  }
+}
+
+// The search table of a spherical kernel is sorted by distance, so the centre voxel is the first
+//   member of the patch -- unless the mask excludes it, in which case it is absent from the patch
+//   while its neighbours remain.
+void test_sphere_centre_index() {
+  const MR::Header H = make_header();
+  {
+    MR::Image<bool> mask = make_mask(H);
+    SphereFixedRadius kernel(H, no_subsampling, 4.0);
+    kernel.set_mask(mask);
+    check(centre_is(kernel(centre_pos), centre_pos), "unmasked sphere: centre index locates the centre voxel");
+  }
+  {
+    MR::Image<bool> mask = make_mask(H);
+    exclude(mask, Voxel::index_type(3, 3, 2));
+    exclude(mask, Voxel::index_type(2, 3, 3));
+    SphereFixedRadius kernel(H, no_subsampling, 4.0);
+    kernel.set_mask(mask);
+    check(centre_is(kernel(centre_pos), centre_pos),
+          "sphere with excluded neighbours: centre index locates the centre voxel");
+  }
+  {
+    MR::Image<bool> mask = make_mask(H);
+    exclude(mask, centre_pos);
+    SphereFixedRadius kernel(H, no_subsampling, 4.0);
+    kernel.set_mask(mask);
+    const Data patch = kernel(centre_pos);
+    check(!patch.voxels.empty(), "a sphere whose centre is excluded still holds its other voxels");
+    check(patch.centre_index == -1, "an excluded centre voxel is reported as absent from the sphere patch");
+  }
+}
+
 } // namespace
 
 int main() {
   test_cuboid_distances();
+  test_cuboid_centre_index();
+  test_sphere_centre_index();
 
   if (failures == 0)
     std::fprintf(stderr, "\nkernel_geometry: all checks passed\n");

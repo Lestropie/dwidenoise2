@@ -63,7 +63,21 @@ protected:
   };
 
   std::shared_ptr<Shared> shared;
+  // Index within every patch of the voxel at the processed position, if processed positions
+  //   coincide with voxel centres (no sub-sampling); -1 otherwise
   const ssize_t centre_index;
+
+  // Index within the patch at processed position "pos" of the voxel at that position, or -1 if it
+  //   is not a member. The search table is sorted by distance, so where processed positions coincide
+  //   with voxel centres the voxel at "pos" is the first member of the patch -- but only if the mask
+  //   admits it; otherwise the first member is a neighbour, and the centre voxel is absent.
+  //   "mask" is the calling thread's own accessor to mask_image.
+  ssize_t patch_centre_index(const Voxel::index_type &pos, Image<bool> &mask) const {
+    if (centre_index < 0)
+      return -1;
+    assign_pos_of(pos).to(mask);
+    return mask.value() ? centre_index : -1;
+  }
 
   // Determine an appropriate bounding box from which to generate the search table
   // Find the radius for which 7/8 of the sphere will contain the minimum number of voxels, then round up
