@@ -543,7 +543,7 @@ void run(Header &dwi,
   //   the -noise_dof and -vst_method options (Gaussian for complex data).
   std::shared_ptr<NoiseModel::Base> noise_model = make_noise_model(is_complex<T>::value);
 
-  Preconditioner<T> preconditioner(input, demodulation, demean, user_vst_image, noise_model, grad);
+  Preconditioner<T> preconditioner(input, mask, demodulation, demean, user_vst_image, noise_model, grad);
   // Cold adaptive-phase-correction solves within the noise-estimation iterations below are
   //   bootstraps: the final (reconstruction) pass re-estimates every volume's phase at native
   //   resolution, so they may be solved on a 2x-downsampled grid. Cleared before that final pass
@@ -776,6 +776,10 @@ void run(Header &dwi,
 
   // reverse effects of preconditioning
   preconditioner(output_preconditioned, output, true, bias_handling, debias_anchor);
+
+  // Denoising is complete: voxels excluded from processing (NaN-filled by the preconditioner)
+  //   receive the input data unmodified
+  inject_excluded(input, output, mask);
 
   // Modify some optional outputs to better reflect utilisation of preconditioning. The
   //   group-mean components regressed out by demeaning are added back to the reported ranks here,
