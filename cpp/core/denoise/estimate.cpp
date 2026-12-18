@@ -71,6 +71,7 @@ Estimate<F>::Estimate(const Image<F> &image,
   //   the converse does not hold (the labels also stratify the partitioning, so they are supplied
   //   whenever partitioning is active, including when the preconditioner did the demeaning).
   assert(demean_site != demean_site_t::ESTIMATOR || !this->volume_group.empty());
+  no_data_counter.store(0, std::memory_order_release);
   pca_failure_counter.store(0, std::memory_order_release);
   no_threshold_counter.store(0, std::memory_order_release);
   allocate_partition_storage();
@@ -187,6 +188,13 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
   XtX.fill(std::numeric_limits<F>::signaling_NaN());
   s.fill(std::numeric_limits<default_type>::signaling_NaN());
 #endif
+
+  if (n == 0) {
+    threshold = Estimator::Result();
+    no_data_counter.fetch_add(1, std::memory_order_relaxed);
+    write_empty_patch_exports(voxel);
+    return;
+  }
 
   load_data(dwi);
   assert(X.leftCols(n).allFinite());
@@ -363,10 +371,40 @@ template <typename F> void Estimate<F>::operator()(Image<F> &dwi) {
   }
 }
 
+// Every per-patch export of the estimation, at processed position "voxel", for a patch with no
+//   members (see the explanation accompanying the declaration). -patchcount and the eigenspectra
+//   are not written: a patch with no members contributes to neither.
+template <typename F> void Estimate<F>::write_empty_patch_exports(const Kernel::Voxel::index_type &voxel) {
+  constexpr float NaN = std::numeric_limits<float>::quiet_NaN();
+  auto ss_index = subsample->in2ss(voxel);
+  // As for any other patch without a usable threshold, -noise_out receives NaN (to be imputed by
+  //   the conditioning of the noise level map), and the voxel is absent from -noise_valid.
+  for (Image<float> *image : {&exports.noise_out, &exports.lamplus, &exports.lammax_noise, &exports.max_dist}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index).to(*image);
+      image->value() = NaN;
+    }
+  }
+  if (exports.noise_valid.valid()) {
+    assign_pos_of(ss_index).to(exports.noise_valid);
+    exports.noise_valid.value() = false;
+  }
+  for (Image<uint16_t> *image : {&exports.rank_pcanonzero, &exports.rank_input, &exports.voxelcount}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index).to(*image);
+      image->value() = 0;
+    }
+  }
+}
+
 template <typename F> void Estimate<F>::report_warnings() const {
-  const ssize_t count = pca_failure_counter.load(std::memory_order_acquire);
-  if (count > 0) {
-    WARN("A total of " + str(count) + " PCA kernels failed to converge");
+  const ssize_t no_data_count = no_data_counter.load(std::memory_order_acquire);
+  if (no_data_count > 0) {
+    WARN("A total of " + str(no_data_count) + " PCA kernels had no input data");
+  }
+  const ssize_t pca_failure_count = pca_failure_counter.load(std::memory_order_acquire);
+  if (pca_failure_count > 0) {
+    WARN("A total of " + str(pca_failure_count) + " PCA kernels failed to converge");
   }
   // An imposed estimator handed an unusable noise level reports here rather than throwing: this
   //   count is accumulated inside a ThreadedLoop functor, from which an exception cannot safely

@@ -93,6 +93,18 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
 
   Estimate<F>::operator()(dwi);
 
+  // Nothing can be reconstructed from a patch with no members. Under exclusive aggregation a voxel's
+  //   output is drawn solely from its own column of the one patch centred on it; a voxel excluded by
+  //   the mask is a member of no patch, its own included (centre_index == -1), so nothing can be
+  //   reconstructed for it either, even where its patch has other members. In both cases the output
+  //   image is left unwritten here: the voxel is excluded by the mask, and its input data are
+  //   restored into the output once denoising is complete (see inject_excluded()).
+  if (Estimate<F>::patch.voxels.empty() ||
+      (aggregator == aggregator_type::EXCLUSIVE && Estimate<F>::patch.centre_index < 0)) {
+    write_unreconstructed_exports(dwi);
+    return;
+  }
+
   // If only the data computed when this voxel was the centre of the patch
   //   is to be used for synthesis of the output image,
   //   then only that individual column needs to be reconstructed;
@@ -105,6 +117,9 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
 
   if (exclusive) {
     assert(Estimate<F>::patch.centre_index >= 0);
+    assert((Estimate<F>::patch.voxels[Estimate<F>::patch.centre_index].index ==
+            Kernel::Voxel::index_type(dwi.index(0), dwi.index(1), dwi.index(2)))
+               .all());
     assign_pos_of(dwi).to(out);
     out.row(3) = Xr.col(0);
     if (Estimate<F>::exports.sum_aggregation.valid()) {
@@ -168,6 +183,39 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
   if (Estimate<F>::exports.variance_removed.valid()) {
     assign_pos_of(ss_index, 0, 3).to(Estimate<F>::exports.variance_removed);
     Estimate<F>::exports.variance_removed.value() = moments.variance_removed();
+  }
+}
+
+template <typename F> void Recon<F>::write_unreconstructed_exports(Image<F> &dwi) {
+  constexpr float NaN = std::numeric_limits<float>::quiet_NaN();
+  Exports &exports = Estimate<F>::exports;
+  // Per-patch exports of reconstruction: no filter was applied to this patch
+  auto ss_index = Estimate<F>::subsample->in2ss({dwi.index(0), dwi.index(1), dwi.index(2)});
+  for (Image<float> *image : {&exports.trace_patch, &exports.variance_removed}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index, 0, 3).to(*image);
+      image->value() = NaN;
+    }
+  }
+  // Per-voxel exports: under exclusive aggregation the processed voxel is the only one to which this
+  //   patch would have contributed; under any other aggregator a patch with no members contributes
+  //   to no voxel, and those voxels to which no patch contributes at all are dealt with once
+  //   aggregation is complete (see MomentAggregationFunctor in dwidenoise2).
+  if (aggregator == aggregator_type::EXCLUSIVE) {
+    if (exports.sum_aggregation.valid()) {
+      assign_pos_of(dwi, 0, 3).to(exports.sum_aggregation);
+      exports.sum_aggregation.value() = 0.0F;
+    }
+    if (exports.trace_output.valid()) {
+      assign_pos_of(dwi, 0, 3).to(exports.trace_output);
+      exports.trace_output.value() = NaN;
+    }
+    if (exports.dof_output.valid()) {
+      assign_pos_of(dwi, 0, 3).to(exports.trace2_accum);
+      assign_pos_of(dwi, 0, 3).to(exports.trace4_accum);
+      exports.trace2_accum.value() = NaN;
+      exports.trace4_accum.value() = NaN;
+    }
   }
 }
 

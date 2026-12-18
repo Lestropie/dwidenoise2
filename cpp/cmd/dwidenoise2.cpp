@@ -415,12 +415,14 @@ private:
   Image<T> output_preconditioned;
 };
 
-// Divide an accumulated per-voxel filter-moment map by its accumulated aggregation weight
-//   (0 where the weight is 0).
+// Divide an accumulated per-voxel filter-moment map by its accumulated aggregation weight. Where that
+//   weight is 0 no patch contributed to the voxel -- as is the case for every voxel excluded by the
+//   mask -- and the moment is without value: NaN (see the explanation preceding
+//   Estimate::write_empty_patch_exports()).
 struct MomentAggregationFunctor {
   void operator()(Image<float> &moment, Image<float> &sum_aggregation) {
     const float sum = sum_aggregation.value();
-    moment.value() = sum == 0.0F ? 0.0F : (moment.value() / sum);
+    moment.value() = sum == 0.0F ? std::numeric_limits<float>::quiet_NaN() : (moment.value() / sum);
   }
 };
 
@@ -447,7 +449,9 @@ class MomentAddbackFunctor {
 public:
   MomentAddbackFunctor(const float null_rank, const float max_rank) : null_rank(null_rank), max_rank(max_rank) {}
   void operator()(Image<float> &moment) {
-    moment.value() = std::min<float>(float(moment.value()) + null_rank, max_rank);
+    // A voxel without a filter moment (NaN) remains so
+    if (std::isfinite(moment.value()))
+      moment.value() = std::min<float>(float(moment.value()) + null_rank, max_rank);
   }
 
 private:
@@ -460,14 +464,18 @@ private:
 //   nu = (sum_i w_i^2)^2 / (sum_i w_i^4). By Cauchy-Schwarz this cannot exceed the number of
 //   contributing components, hence never exceeds the volume count; it is clamped regardless against
 //   accumulated floating-point error. A vanishing fourth moment means no component survived at this
-//   voxel, for which the degrees of freedom are zero.
+//   voxel, for which the degrees of freedom are zero. A voxel without filter moments (NaN: no patch
+//   contributed to it) has no degrees of freedom either, and remains NaN.
 class DofOutputFunctor {
 public:
   explicit DofOutputFunctor(const float max_rank) : max_rank(max_rank) {}
   void operator()(Image<float> &dof_output, Image<float> &trace2, Image<float> &trace4) {
     const float t2 = trace2.value();
     const float t4 = trace4.value();
-    dof_output.value() = t4 > 0.0F ? std::min<float>(Math::pow2(t2) / t4, max_rank) : 0.0F;
+    if (!std::isfinite(t2) || !std::isfinite(t4))
+      dof_output.value() = std::numeric_limits<float>::quiet_NaN();
+    else
+      dof_output.value() = t4 > 0.0F ? std::min<float>(Math::pow2(t2) / t4, max_rank) : 0.0F;
   }
 
 private:
@@ -557,7 +565,7 @@ void run(Header &dwi,
   //   the effective receive-channel count is instead inferred from the header key-values.
   std::shared_ptr<NoiseModel::Base> noise_model = make_noise_model(is_complex<T>::value, dwi);
 
-  Preconditioner<T> preconditioner(input, demodulation, demean, user_vst_image, noise_model, grad);
+  Preconditioner<T> preconditioner(input, mask, demodulation, demean, user_vst_image, noise_model, grad);
   // Cold adaptive-phase-correction solves within the noise-estimation iterations below are
   //   bootstraps: the final (reconstruction) pass re-estimates every volume's phase at native
   //   resolution, so they may be solved on a 2x-downsampled grid. Cleared before that final pass
@@ -803,6 +811,10 @@ void run(Header &dwi,
 
   // reverse effects of preconditioning
   preconditioner(output_preconditioned, output, true, bias_handling, debias_anchor);
+
+  // Denoising is complete: voxels excluded from processing (NaN-filled by the preconditioner)
+  //   receive the input data unmodified
+  inject_excluded(input, output, mask);
 
   // Modify some optional outputs to better reflect utilisation of preconditioning. The
   //   group-mean components regressed out by demeaning are added back to the reported ranks here,
@@ -1305,7 +1317,8 @@ void run() {
   opt = get_options("sum_aggregation");
   if (!opt.empty()) {
     if (aggregator == aggregator_type::EXCLUSIVE) {
-      WARN("Output from -sum_aggregation will just contain 1 for every voxel processed: "
+      WARN("Output from -sum_aggregation will just contain 1 for every voxel reconstructed "
+           "(and 0 for every voxel excluded from processing): "
            "no patch aggregation takes place when output series comes exclusively from central patch");
     }
     final_exports.set_sum_aggregation(opt[0][0].as_text());

@@ -63,6 +63,11 @@ protected:
   // Reusable memory
   vector_type w;
   typename Estimate<F>::MatrixType Xr;
+
+  // Write the exports of reconstruction for the patch at the processed position of "dwi" where no
+  //   reconstruction takes place: a patch with no members, or under exclusive aggregation a centre
+  //   voxel excluded by the mask (see the explanation preceding Estimate::write_empty_patch_exports()).
+  void write_unreconstructed_exports(Image<F> &dwi);
 };
 
 } // namespace MR::Denoise

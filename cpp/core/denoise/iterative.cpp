@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cassert>
 
-#include "algo/threaded_copy.h"
 #include "algo/threaded_loop.h"
 #include "denoise/estimate.h"
 #include "exception.h"
@@ -87,10 +86,11 @@ void estimate(Image<T> &input,
                                     prmse,
                                     preconditioner.partition_null_rank());
   kernel->set_mask(mask);
-  if (preconditioner.noop())
-    threaded_copy(input, input_preconditioned);
-  else
-    preconditioner(input, input_preconditioned, false);
+  // The forward transform is applied even where it would otherwise do nothing but copy the data
+  //   (no phase demodulation, variance-stabilising transform, demeaning or temporal subset):
+  //   the preconditioner holds a mask of valid data at all times, and every voxel that the mask
+  //   excludes must be NaN-filled rather than copied.
+  preconditioner(input, input_preconditioned, false);
   {
     Estimate<T> func(input_preconditioned,
                      subsample,

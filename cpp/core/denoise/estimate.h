@@ -215,13 +215,44 @@ protected:
   //   component as signal, or the noise part of a valid spectrum is identically zero. Both
   //   populations become NaN in the noise level map and are imputed there, but conflating them in
   //   the reporting would attribute a property of the data to a numerical failure.
+  // A third population, counted by no_data_counter, never reaches decomposition at all: patches
+  //   with no members, every voxel within their reach having been excluded by the mask of valid
+  //   data (see write_empty_patch_exports()).
+  static std::atomic<ssize_t> no_data_counter;
   static std::atomic<ssize_t> pca_failure_counter;
   static std::atomic<ssize_t> no_threshold_counter;
 
   void load_data(Image<F> &image);
+
+  // Optional exports that have no value at a given position are written as quiet NaN, which is
+  //   also what -noise_out and -lamplus already receive where a decomposition fails or no
+  //   threshold can be found. Exports of integer type cannot hold NaN; they receive 0, which for
+  //   each of them (a rank or a voxel count) is the truthful value where no patch was decomposed.
+  //   Such values arise in the following circumstances, which are NOT limited to exclusive
+  //   aggregation with a centre voxel absent from the mask of valid data:
+  //   - A patch with no members (every voxel within its reach excluded by the mask), under any
+  //       aggregator: nothing was decomposed, so every per-patch export is without value.
+  //       This occurs wherever a patch is centred within an excluded region larger than the
+  //       kernel, eg. zero-filled background, and under spatial sub-sampling a patch need not be
+  //       centred on any voxel at all. See write_empty_patch_exports().
+  //   - Under exclusive aggregation, a voxel excluded by the mask, whether or not its patch has
+  //       other members: the patch may still be decomposed, and the exports of that estimation
+  //       (noise level etc.) remain valid, but no reconstruction takes place, so the per-patch
+  //       exports of reconstruction (-trace_patch, -variance_removed) and the per-voxel filter
+  //       moments (-trace_output, -dof_output) are without value.
+  //       See Recon<F>::write_unreconstructed_exports().
+  //   - Under any other aggregator, a voxel to which no patch contributed (zero accumulated
+  //       aggregation weight), which includes every voxel excluded by the mask: its filter moments
+  //       are without value. See MomentAggregationFunctor and DofOutputFunctor in dwidenoise2.
+  //   -sum_aggregation is the one per-voxel export that is not written as NaN for these voxels:
+  //   it is a sum of aggregation weights, and where no patch contributed that sum is 0.
+  //   The output image itself, at every voxel excluded by the mask, receives the input data
+  //   unmodified (see inject_excluded()).
+  void write_empty_patch_exports(const Kernel::Voxel::index_type &voxel);
 };
 
 template <typename F> std::mutex Estimate<F>::mutex;
+template <typename F> std::atomic<ssize_t> Estimate<F>::no_data_counter;
 template <typename F> std::atomic<ssize_t> Estimate<F>::pca_failure_counter;
 template <typename F> std::atomic<ssize_t> Estimate<F>::no_threshold_counter;
 
