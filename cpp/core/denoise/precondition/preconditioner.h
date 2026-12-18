@@ -203,13 +203,6 @@ public:
     return partitioning_active ? 0 : demean_rank();
   }
 
-  // A mask necessitates the forward transform even when there is otherwise nothing to do,
-  //   as excluded voxels must be NaN-filled rather than copied.
-  bool noop() const {
-    return (temporal_subset.empty() && num_volume_groups == 1 && !phase_image.valid() &&
-            !vst_mean_image.valid() && !vst_noise_image.valid());
-  }
-
 private:
   const Header H_in;
   Header H_out;

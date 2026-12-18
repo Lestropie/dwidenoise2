@@ -446,11 +446,14 @@ private:
   Image<T> output_preconditioned;
 };
 
-// Divide the per-voxel output rank by its accumulated aggregation weight (0 where the weight is 0).
+// Divide the per-voxel output rank by its accumulated aggregation weight. Where that weight is 0 no
+//   patch contributed to the voxel -- as is the case for every voxel excluded by the mask -- and its
+//   output rank is without value: NaN (see the explanation preceding
+//   Estimate::write_empty_patch_exports()).
 struct RankOutputAggregationFunctor {
   void operator()(Image<float> &rank_output, Image<float> &sum_aggregation) {
     const float sum = sum_aggregation.value();
-    rank_output.value() = sum == 0.0F ? 0.0F : (rank_output.value() / sum);
+    rank_output.value() = sum == 0.0F ? std::numeric_limits<float>::quiet_NaN() : (rank_output.value() / sum);
   }
 };
 
@@ -476,7 +479,9 @@ public:
   RankOutputAddbackFunctor(const float null_rank, const float max_rank)
       : null_rank(null_rank), max_rank(max_rank) {}
   void operator()(Image<float> &rank_output) {
-    rank_output.value() = std::min<float>(float(rank_output.value()) + null_rank, max_rank);
+    // A voxel without an output rank (NaN) remains so
+    if (std::isfinite(rank_output.value()))
+      rank_output.value() = std::min<float>(float(rank_output.value()) + null_rank, max_rank);
   }
 
 private:
@@ -1140,7 +1145,8 @@ void run() {
   opt = get_options("sum_aggregation");
   if (!opt.empty()) {
     if (aggregator == aggregator_type::EXCLUSIVE) {
-      WARN("Output from -sum_aggregation will just contain 1 for every voxel processed: "
+      WARN("Output from -sum_aggregation will just contain 1 for every voxel reconstructed "
+           "(and 0 for every voxel excluded from processing): "
            "no patch aggregation takes place when output series comes exclusively from central patch");
     }
     final_exports.set_sum_aggregation(opt[0][0].as_text());

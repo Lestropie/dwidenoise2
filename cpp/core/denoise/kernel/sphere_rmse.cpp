@@ -35,7 +35,7 @@ Data SphereRMSE::operator()(const Voxel::index_type &pos) const {
   }
   // For thread-safety
   Image<bool> mask(mask_image);
-  Data result(realpos, centre_index);
+  Data result(realpos, patch_centre_index(pos, mask));
   auto table_it = shared->begin();
   default_type max_sq_distance(default_type(0));
   const ssize_t cap_voxels = ssize_t(std::ceil(cap_multiplier * num_volumes));

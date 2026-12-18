@@ -72,13 +72,15 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
 
   Estimate<F>::operator()(dwi);
 
+  // Nothing can be reconstructed from a patch with no members. Under exclusive aggregation a voxel's
+  //   output is drawn solely from its own column of the one patch centred on it; a voxel excluded by
+  //   the mask is a member of no patch, its own included (centre_index == -1), so nothing can be
+  //   reconstructed for it either, even where its patch has other members. In both cases the output
+  //   image is left unwritten here: the voxel is excluded by the mask, and its input data are
+  //   restored into the output once denoising is complete (see inject_excluded()).
   const ssize_t n = Estimate<F>::patch.voxels.size();
-  if (n == 0) {
-    if (Estimate<F>::exports.variance_removed.valid()) {
-      auto ss_index = Estimate<F>::subsample->in2ss({dwi.index(0), dwi.index(1), dwi.index(2)});
-      assign_pos_of(ss_index, 0, 3).to(Estimate<F>::exports.variance_removed);
-      Estimate<F>::exports.variance_removed.value() = std::numeric_limits<float>::quiet_NaN();
-    }
+  if (n == 0 || (aggregator == aggregator_type::EXCLUSIVE && Estimate<F>::patch.centre_index < 0)) {
+    write_unreconstructed_exports(dwi);
     return;
   }
 
@@ -194,6 +196,9 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
   switch (aggregator) {
   case aggregator_type::EXCLUSIVE: {
     assert(Estimate<F>::patch.centre_index >= 0);
+    assert((Estimate<F>::patch.voxels[Estimate<F>::patch.centre_index].index ==
+            Kernel::Voxel::index_type(dwi.index(0), dwi.index(1), dwi.index(2)))
+               .all());
     if (bool(Estimate<F>::threshold)) {
       switch (Estimate<F>::decomp) {
       case decomp_type::BDCSVD: {
@@ -318,6 +323,33 @@ template <typename F> void Recon<F>::operator()(Image<F> &dwi, Image<F> &out) {
   }
 }
 
+template <typename F> void Recon<F>::write_unreconstructed_exports(Image<F> &dwi) {
+  constexpr float NaN = std::numeric_limits<float>::quiet_NaN();
+  Exports &exports = Estimate<F>::exports;
+  // Per-patch exports of reconstruction: no filter was applied to this patch
+  auto ss_index = Estimate<F>::subsample->in2ss({dwi.index(0), dwi.index(1), dwi.index(2)});
+  for (Image<float> *image : {&exports.sum_optshrink, &exports.variance_removed}) {
+    if (image->valid()) {
+      assign_pos_of(ss_index, 0, 3).to(*image);
+      image->value() = NaN;
+    }
+  }
+  // Per-voxel exports: under exclusive aggregation the processed voxel is the only one to which this
+  //   patch would have contributed; under any other aggregator a patch with no members contributes
+  //   to no voxel, and those voxels to which no patch contributes at all are dealt with once
+  //   aggregation is complete (see RankOutputAggregationFunctor in dwidenoise2).
+  if (aggregator == aggregator_type::EXCLUSIVE) {
+    if (exports.sum_aggregation.valid()) {
+      assign_pos_of(dwi, 0, 3).to(exports.sum_aggregation);
+      exports.sum_aggregation.value() = 0.0F;
+    }
+    if (exports.rank_output.valid()) {
+      assign_pos_of(dwi, 0, 3).to(exports.rank_output);
+      exports.rank_output.value() = NaN;
+    }
+  }
+}
+
 template <typename F> void Recon<F>::recon_partitioned(Image<F> &dwi, Image<F> &out) {
   using MatrixType = typename Estimate<F>::MatrixType;
   const ssize_t n = Estimate<F>::patch.voxels.size();
@@ -328,6 +360,9 @@ template <typename F> void Recon<F>::recon_partitioned(Image<F> &dwi, Image<F> &
   const std::vector<ssize_t> &cutoff_part = Estimate<F>::threshold.cutoff_p_partition;
   const bool exclusive = (aggregator == aggregator_type::EXCLUSIVE);
   const ssize_t n_eff = exclusive ? 1 : n;
+  assert(!exclusive || (centre >= 0 && (Estimate<F>::patch.voxels[centre].index ==
+                                        Kernel::Voxel::index_type(dwi.index(0), dwi.index(1), dwi.index(2)))
+                                           .all()));
 
   if (Xr.rows() != Estimate<F>::m || Xr.cols() < n_eff)
     Xr.resize(Estimate<F>::m, n_eff);

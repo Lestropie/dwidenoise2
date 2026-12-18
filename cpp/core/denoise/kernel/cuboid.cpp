@@ -27,7 +27,7 @@ Cuboid::Cuboid(const Header &header,
       // Only sensible if no subsampling is performed,
       //   and every single DWI voxel is reconstructed from a patch centred at that voxel,
       //   with no overcomplete local PCA (aggregator == EXCLUSIVE)
-      centre_index(subsample_factors == std::array<ssize_t, 3>({1, 1, 1}) ? (size / 2) : -1) {
+      centred(subsample_factors == std::array<ssize_t, 3>({1, 1, 1})) {
   for (ssize_t axis = 0; axis != 3; ++axis) {
     // shape_description promises that the entire volume of a cuboid kernel resides within the
     //   image FoV; an extent larger than the image cannot satisfy that for any offset, and
@@ -70,7 +70,11 @@ Data Cuboid::operator()(const Voxel::index_type &pos) const {
   assert(mask_image.valid());
   // For thread-safety
   Image<bool> mask(mask_image);
-  Data result(voxel2real(pos), centre_index);
+  // The centre index is determined during traversal rather than assumed to be size/2: voxels
+  //   excluded by the mask are omitted from the patch, so the position of the centre voxel within
+  //   the list depends on how many of the voxels preceding it were admitted; and if the centre
+  //   voxel is itself excluded, it is absent from the patch altogether (centre_index remains -1).
+  Data result(voxel2real(pos), -1);
   Voxel::index_type voxel;
   Offset::index_type offset;
   for (offset[2] = bounding_box(2, 0); offset[2] <= bounding_box(2, 1); ++offset[2]) {
@@ -82,6 +86,8 @@ Data Cuboid::operator()(const Voxel::index_type &pos) const {
         assert(!is_out_of_bounds(H, voxel, 0, 3));
         assign_pos_of(voxel).to(mask);
         if (mask.value()) {
+          if (centred && offset[0] == 0 && offset[1] == 0 && offset[2] == 0)
+            result.centre_index = ssize_t(result.voxels.size());
           const default_type sq_distance = Math::pow2((pos[0] + halfvoxel_offsets[0] - voxel[0]) * H.spacing(0)) + //
                                            Math::pow2((pos[1] + halfvoxel_offsets[1] - voxel[1]) * H.spacing(1)) + //
                                            Math::pow2((pos[2] + halfvoxel_offsets[2] - voxel[2]) * H.spacing(2));  //

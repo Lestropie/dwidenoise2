@@ -37,7 +37,9 @@ public:
 private:
   Eigen::Array<int, 3, 2> bounding_box;
   const ssize_t size;
-  const ssize_t centre_index;
+  // Whether processed positions coincide with voxel centres (no sub-sampling), so that each patch
+  //   has a centre voxel whose index within the patch can be reported
+  const bool centred;
 };
 
 } // namespace MR::Denoise::Kernel
