@@ -72,6 +72,7 @@ Estimate<F>::Estimate(const Image<F> &image,
   //   whenever partitioning is active, including when the preconditioner did the demeaning).
   assert(demean_site != demean_site_t::ESTIMATOR || !this->volume_group.empty());
   pca_failure_counter.store(0, std::memory_order_release);
+  no_threshold_counter.store(0, std::memory_order_release);
   allocate_partition_storage();
 }
 
